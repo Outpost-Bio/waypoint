@@ -294,9 +294,38 @@ Taxa identifiers should be **full lineage strings** (`k__Bacteria; p__Firmicutes
 |---|---|---|
 | `--no_normalize` | off | Skip row-normalization (use if the matrix already holds relative abundances). |
 | `--keep_zeros` | off | Keep zero-abundance entries in each sample's lists. |
+| `--no_consolidate` | off | Skip the taxonomy consolidation described below. |
 | `--metadata PATH` | none | CSV/TSV/parquet of per-sample metadata (indexed by sample ID); columns are merged into the output for use as labels/targets. |
 
 A tiny MGnify-style example lives at `examples/abundance_matrix.tsv` (6 samples, 11 lineages at varying depths).
+
+### Taxonomy consolidation (on by default)
+
+`prepare-dataset` and `matrix_to_waypoint_df` now **consolidate the taxonomy before
+converting**, and print or warn about what they changed. Pass `--no_consolidate`
+(CLI) or `consolidate=False` (Python) for the previous behaviour.
+
+Two things are consolidated, and neither renames a taxon:
+
+- **Rows restated by their children.** Profilers like MetaPhlAn report every rank,
+  giving each parent the sum of its children — so a file can sum to several hundred
+  percent with no row being individually wrong. Row-normalizing that returns a
+  composition in which each parent dilutes its own children. These cells are zeroed
+  *per sample*, because the same column can restate in one sample and hold reads
+  the classifier placed at that rank and no deeper in another, which is valid data.
+- **Spellings of one lineage.** `k__Bacteria|p__Firmicutes` and
+  `k__Bacteria;p__Firmicutes` are the same reads written two ways, so they are
+  re-spelled to one convention and summed. SILVA's `D_0__`…`D_6__` prefixes, GTDB's
+  `d__` root rank, Greengenes brackets and MetaPhlAn's `t__` strain level are all
+  handled.
+
+Nomenclature is a separate matter, because the right answer depends on the
+checkpoint rather than the file: a vocabulary is fixed at training time and may
+predate a rename. `waypoint_bio.inputs` provides `audit_coverage` to measure how
+much of a profile a given checkpoint can address, and `translate_matrix` to rewrite
+labels into the spellings that checkpoint holds. Neither is applied automatically —
+the tokenizer does an exact lookup — so `audit_coverage` reports what the model
+reaches as given *and* what it would reach after translating.
 
 ### Using the converter from Python
 

@@ -17,7 +17,7 @@ from pathlib import Path
 import pandas as pd
 
 from waypoint_bio._paths import resolve_packaged_path
-from waypoint_bio.tokenizer import TAXON_RANK_PREFIXES
+from waypoint_bio._ranks import TAXON_RANK_PREFIXES
 
 
 def _format_taxon_columns(columns, taxonomy_format: str) -> list[str]:
@@ -43,6 +43,7 @@ def matrix_to_waypoint_df(
     normalize: bool = True,
     drop_zeros: bool = True,
     metadata: pd.DataFrame | None = None,
+    consolidate: bool = True,
 ) -> pd.DataFrame:
     """Convert a sample x taxa abundance matrix into waypoint format.
 
@@ -65,9 +66,26 @@ def matrix_to_waypoint_df(
     metadata:
         Optional DataFrame indexed by sample ID; merged in as extra columns
         (e.g. labels for downstream tasks).
+    consolidate:
+        Collapse the matrix onto one row per lineage first: drop rows whose
+        reads are restated by their own children, and sum spellings of the same
+        lineage. What it did is reported through :mod:`warnings`, because
+        converting a restated profile returns a composition in which each
+        parent dilutes its own children and nothing downstream can tell.
+        See :func:`waypoint_bio.inputs.consolidate`.
     """
     if matrix.empty:
         raise ValueError("matrix is empty")
+
+    if consolidate:
+        import warnings
+
+        from waypoint_bio.inputs import consolidate as _consolidate
+
+        matrix, what = _consolidate(matrix)
+        if what.changed or what.unreadable:
+            warnings.warn(f"taxonomy consolidated:\n  {what.summary()}",
+                          stacklevel=2)
 
     abundances = matrix.astype(float)
     taxon_strings = _format_taxon_columns(matrix.columns, taxonomy_format)

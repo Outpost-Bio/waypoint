@@ -1,0 +1,59 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv lock --check   # the committed lock must already contain the dev group
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      # Only pandas and pytest: waypoint_bio._ranks and waypoint_bio.inputs are
+      # deliberately free of transformers, so the input suite needs no torch and
+      # the job stays under a minute.
+      - run: uv pip install --system pandas pytest
+      - run: pytest -q
+
+      # The shipped rename table is derived from NCBI; this asserts it still
+      # contains the renames the suite relies on, without re-downloading 76 MB
+      # of taxdump on every run.
+      - run: python -c "from waypoint_bio.inputs import renames; t=renames(); assert t['phylum']['firmicutes']=='Bacillota', 'rename table missing or stale'; print(sum(len(v) for v in t.values()), 'renames')"
+        env:
+          PYTHONPATH: src
+
+  installed:
+    # The fast job installs pandas only, so nothing there imports
+    # waypoint_bio.tokenizer -- and the rank vocabulary moved out of it. Without
+    # this, a missing re-export passes CI and then breaks pretrain/finetune/embed
+    # at import. Also checks the rename table survived the wheel build.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: uv build --wheel
+      # CPU wheels: the CUDA build is several GB and nothing here runs on a GPU.
+      - run: uv pip install --system --extra-index-url https://download.pytorch.org/whl/cpu dist/*.whl
+      - run: |
+          python - <<'EOF'
+          import importlib, waypoint_bio.tokenizer as t
+          missing = [n for n in t.__all__ if not hasattr(t, n)]
+          assert not missing, f"tokenizer re-exports missing: {missing}"
+          for m in ("waypoint_bio.dataset", "waypoint_bio.embed", "waypoint_bio.finetune"):
+              importlib.import_module(m)
+          from waypoint_bio.inputs import renames
+          table = renames()
+          assert table.get("phylum", {}).get("firmicutes") == "Bacillota", \
+              "rename table absent from the installed wheel"
+          print(f"ok: {len(t.__all__)} re-exports, {sum(len(v) for v in table.values())} renames")
+          EOF
