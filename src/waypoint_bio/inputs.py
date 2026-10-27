@@ -242,17 +242,6 @@ def _children_by_parent(labels) -> dict[str, list[tuple[str, int]]]:
     return out
 
 
-def _internal_labels(labels) -> list[str]:
-    """Labels that another label extends — i.e. inner nodes of the tree.
-
-    Being an inner node is not itself a problem; see :func:`_restatement_mask`.
-    """
-    normalised = {label: normalise_taxonomy(label)[0] for label in labels}
-    has_children = _children_by_parent([t for t in normalised.values() if t])
-    return [label for label, text in normalised.items()
-            if text and text in has_children]
-
-
 def _restatement_mask(matrix, rtol: float = 0.01) -> dict:
     """Per label, a boolean Series: does it restate the level below, per sample?
 
@@ -332,6 +321,10 @@ class Consolidation:
     respelled: dict[str, str] = field(default_factory=dict)
     #: ``kept label -> labels summed into it``, for spellings of one lineage.
     merged: dict[str, list[str]] = field(default_factory=dict)
+    #: ``species label -> strain rows summed into it``. Strains are below the
+    #: ranks this package models; several SGBs of one species become one row.
+    #: Not a spelling difference, so not reported under :attr:`merged`.
+    folded: dict[str, list[str]] = field(default_factory=dict)
     #: Labels carrying no rank prefix this package reads. Left exactly as they
     #: are: they tokenise as unknown, and guessing at them would be worse.
     unreadable: list[str] = field(default_factory=list)
@@ -340,14 +333,14 @@ class Consolidation:
     #: data rather than a double-count. Recorded so a reader can see the
     #: distinction was tested rather than missed.
     left_alone: list[str] = field(default_factory=list)
-    #: ``label -> share of samples`` for rows that restate in most samples but
-    #: not all. Dropping them is still right; the inconsistency means the matrix
-    #: was probably merged from sources that do not agree.
-    partially_restated: dict[str, float] = field(default_factory=dict)
+    #: ``label -> samples where it restated``, for rows zeroed in some samples
+    #: and kept with their own reads in others. A row that is zero where it was
+    #: not restating (the taxon is absent there) is not partial.
+    partially_restated: dict[str, list[str]] = field(default_factory=dict)
 
     @property
     def changed(self) -> bool:
-        return bool(self.restated or self.respelled or self.merged)
+        return bool(self.restated or self.respelled or self.merged or self.folded)
 
     def summary(self) -> str:
         if not (self.changed or self.unreadable or self.left_alone):
@@ -371,6 +364,10 @@ class Consolidation:
             n = sum(len(v) for v in self.merged.values())
             lines.append(f"summed {n} label(s) onto {len(self.merged)} lineage(s) "
                          "they spell differently")
+        if self.folded:
+            n = sum(len(v) for v in self.folded.values())
+            lines.append(f"summed {n} strain row(s) into the {len(self.folded)} "
+                         "species they belong to (no rank here models strains)")
         if self.partially_restated:
             n = len(self.partially_restated)
             lines.append(
@@ -455,8 +452,11 @@ def consolidate(matrix, *, drop_restated: bool = True, respell: bool = True):
         work = work.copy()
         for col, mask in masks.items():
             restated.append(col)
+            # Partial only where the row keeps reads of its own somewhere; a
+            # zero cell is an absent taxon, not an inconsistency.
+            kept_elsewhere = (work[col] > 0) & ~mask
             work.loc[mask, col] = 0.0
-            if not bool(mask.all()):
+            if bool(kept_elsewhere.any()):
                 partially_restated[col] = [str(i) for i in mask.index[mask]]
         # 5a. a column zeroed in every sample carries nothing
         empty = [c for c in restated if not bool((work[c] != 0).any())]
@@ -464,6 +464,7 @@ def consolidate(matrix, *, drop_restated: bool = True, respell: bool = True):
             work = work.drop(columns=empty)
 
     # 5b. strain segments go now, and any duplicate they were hiding is summed
+    folded: dict[str, list[str]] = {}
     if respell:
         before = [str(c) for c in work.columns]
         work = work.rename(columns=lambda c: normalise_taxonomy(str(c))[0])
@@ -471,20 +472,24 @@ def consolidate(matrix, *, drop_restated: bool = True, respell: bool = True):
             groups = {}
             for original, token in zip(before, [str(c) for c in work.columns]):
                 groups.setdefault(token, []).append(original)
-            for token, originals in groups.items():
-                if len(originals) > 1:
-                    merged.setdefault(token, []).extend(originals)
+            folded = {token: originals for token, originals in groups.items()
+                      if len(originals) > 1}
             work = work.T.groupby(level=0).sum().T
 
     unreadable = [
         label for label in labels
         if not _has_known_rank(normalise_taxonomy(label)[0])
     ]
-    left_alone = [c for c in _internal_labels(labels) if c not in restated]
+    # Compared on the form detection used, so a '|' label whose ';' form was
+    # restated is not also reported as kept.
+    key = (lambda c: full[c]) if respell else (lambda c: c)
+    gone = set(restated)
+    has_children = _children_by_parent(sorted({key(c) for c in labels if key(c)}))
+    left_alone = [c for c in labels if key(c) in has_children and key(c) not in gone]
     return work, Consolidation(
         restated=restated, restated_share=share, respelled=respelled,
-        merged=merged, unreadable=unreadable, left_alone=left_alone,
-        partially_restated=partially_restated,
+        merged=merged, folded=folded, unreadable=unreadable,
+        left_alone=left_alone, partially_restated=partially_restated,
     )
 
 
