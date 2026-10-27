@@ -283,8 +283,10 @@ waypoint pretrain --data examples/abundance_matrix.parquet --model_config config
 | `--orientation` | Layout | Example |
 |---|---|---|
 | `samples_as_rows` | Rows = samples, columns = taxa, first column = sample ID. | A CSV exported from a phyloseq OTU table. |
-| `taxa_as_rows` | Rows = taxa, columns = samples, first column = taxonomy lineage. | MGnify amplicon abundance TSVs. |
-| `auto` (default) | Detected from the first column header (treated as `taxa_as_rows` if the header is `taxonomy`, `lineage`, `taxon`, `otu`, or `#otu id`). | |
+| `taxa_as_rows` | Rows = taxa, columns = samples, first column = taxonomy lineage. | MGnify amplicon abundance TSVs; merged MetaPhlAn tables. |
+| `auto` (default) | Detected from the content: `taxa_as_rows` if most first-column values are lineages (`k__`, `d__`, `sk__`, `D_0__` …), `samples_as_rows` if most column headers are. For bare names, falls back to the first header (`taxonomy`, `lineage`, `taxon`, `otu`, `#otu id` or `clade_name` mean `taxa_as_rows`). | |
+
+Leading `#` comment lines without a delimiter, such as MetaPhlAn's `#mpa_v…` database line, are skipped. An explicit `--orientation` that the file clearly contradicts stops with an error instead of reading taxa as samples.
 
 Taxa identifiers should be **full lineage strings** (`k__Bacteria; p__Firmicutes; … ; g__Lactobacillus`) so the tokenizer can extract whichever rank the model was trained at (genus by default) and fall back to a higher rank when a lineage is shorter. If your column / row headers are bare names instead (e.g. just `Lactobacillus`), pass `--taxonomy_format genus` (or `species`, `family`, …) to prefix them with the rank tag — but be aware this disables higher-rank fallback.
 

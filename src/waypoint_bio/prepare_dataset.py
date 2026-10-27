@@ -73,8 +73,9 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         help=(
             "Matrix layout. 'samples_as_rows': rows = samples, columns = taxa. "
             "'taxa_as_rows': rows = taxa, columns = samples (first column is the "
-            "taxonomy lineage; MGnify-style). 'auto' (default): detected from "
-            "the first column header."
+            "taxonomy lineage; MGnify-style, merged MetaPhlAn). 'auto' (default): "
+            "detected from whether the first column or the headers hold "
+            "taxonomy lineages."
         ),
     )
     parser.add_argument(

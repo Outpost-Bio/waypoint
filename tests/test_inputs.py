@@ -790,3 +790,101 @@ def test_the_shipped_table_satisfies_the_guard_fixture():
         assert table.get(rank, {}).get(old) == expected, f"{rank}/{old}"
     for rank, old in FORBIDDEN:
         assert old not in table.get(rank, {}), f"{rank}/{old} must not be a rename"
+
+
+# ── found by running real exports (MetaPhlAn 4, SILVA 132/138, MGnify v6) ────
+
+def _write(tmp_path, name, text):
+    path = tmp_path / name
+    path.write_text(text)
+    return path
+
+
+METAPHLAN_MERGED = (
+    "{header}\tC1\tC2\n"
+    "k__Bacteria\t100\t100\n"
+    "k__Bacteria|p__Firmicutes\t60\t100\n"
+    "k__Bacteria|p__Firmicutes|g__Blautia\t60\t100\n"
+    "k__Bacteria|p__Bacteroidetes\t40\t0\n"
+    "k__Bacteria|p__Bacteroidetes|g__Bacteroides\t40\t0\n"
+)
+
+
+@pytest.mark.parametrize("header", ["ID", "clade_name", "Sample"])
+def test_a_merged_metaphlan_table_is_read_as_taxa_by_rows(tmp_path, header):
+    # MetaPhlAn's merge script writes `clade_name`; pipelines rename it (`ID`).
+    # The header name is not a reliable signal; the lineage-shaped values are.
+    from waypoint_bio.abundance_matrix import load_abundance_matrix
+
+    m = load_abundance_matrix(_write(tmp_path, "mpa.tsv", METAPHLAN_MERGED.format(header=header)))
+    assert list(m.index) == ["C1", "C2"]
+    assert "k__Bacteria|p__Firmicutes|g__Blautia" in m.columns
+
+
+def test_a_leading_metaphlan_comment_line_is_skipped(tmp_path):
+    from waypoint_bio.abundance_matrix import load_abundance_matrix
+
+    text = "#mpa_vJun23_CHOCOPhlAnSGB_202403\n" + METAPHLAN_MERGED.format(header="clade_name")
+    m = load_abundance_matrix(_write(tmp_path, "mpa.tsv", text))
+    assert m.shape == (2, 5)
+
+
+def test_a_samples_by_rows_table_with_an_id_column_is_not_transposed(tmp_path):
+    # `ID` is also a common sample-ID header; the taxa are then the headers.
+    from waypoint_bio.abundance_matrix import load_abundance_matrix
+
+    text = ("ID,k__Bacteria;p__Firmicutes;g__Blautia,k__Bacteria;p__Bacteroidetes;g__Bacteroides\n"
+            "s1,60,40\ns2,10,90\n")
+    m = load_abundance_matrix(_write(tmp_path, "qiime.csv", text))
+    assert list(m.index) == ["s1", "s2"]
+
+
+def test_bare_genus_names_still_load_without_complaint(tmp_path):
+    # --taxonomy_format genus inputs carry no prefixes; nothing looks like a
+    # lineage either way, so the header rule decides and nothing is refused.
+    from waypoint_bio.abundance_matrix import load_abundance_matrix
+
+    m = load_abundance_matrix(_write(tmp_path, "g.csv", "sample,Blautia,Bacteroides\ns1,6,4\n"))
+    assert list(m.columns) == ["Blautia", "Bacteroides"]
+
+
+def test_an_explicit_orientation_that_contradicts_the_file_is_refused(tmp_path):
+    # Silently transposing junk into a dataset is worse than stopping.
+    from waypoint_bio.abundance_matrix import load_abundance_matrix
+
+    path = _write(tmp_path, "mpa.tsv", METAPHLAN_MERGED.format(header="ID"))
+    with pytest.raises(ValueError, match="taxa_as_rows"):
+        load_abundance_matrix(path, orientation="samples_as_rows")
+
+
+def test_a_taxon_absent_from_a_sample_is_not_partial_restatement():
+    # MetaPhlAn: Bacteroidetes restates its genus in C1 and is simply absent
+    # (zero) in C2. Nothing was kept anywhere, so nothing is "partial".
+    m = pd.DataFrame({"k__B": [100.0, 100.0],
+                      "k__B;p__Firmicutes": [60.0, 100.0],
+                      "k__B;p__Firmicutes;g__Blautia": [60.0, 100.0],
+                      "k__B;p__Bacteroidetes": [40.0, 0.0],
+                      "k__B;p__Bacteroidetes;g__Bacteroides": [40.0, 0.0]},
+                     index=["C1", "C2"])
+    r = report(m)
+    assert r.partially_restated == {}
+    assert "merged from" not in r.summary() and "only some samples" not in r.summary()
+
+
+def test_restated_rows_are_not_also_reported_as_kept():
+    # Every parent in NESTED is restated; the '|' spelling must not hide that
+    # from the "kept inner nodes" count.
+    r = report(NESTED)
+    assert r.left_alone == []
+    assert "kept" not in r.summary()
+
+
+def test_strains_summed_into_their_species_are_reported_as_folded():
+    S = "k__B;g__Blautia;s__Blautia_wexlerae"
+    m = pd.DataFrame({S: [50.0], S + ";t__SGB1": [30.0], S + ";t__SGB2": [20.0],
+                      "k__B;g__Bacteroides": [50.0]}, index=["s1"])
+    out, what = consolidate(m)
+    assert out.loc["s1", S] == pytest.approx(50.0)
+    assert what.merged == {}
+    assert what.folded == {S: [S + ";t__SGB1", S + ";t__SGB2"]}
+    assert "strain" in what.summary()
