@@ -17,10 +17,14 @@ that nothing looks amiss.
 **Dialect.** The rank prefixes in :data:`~waypoint_bio.tokenizer.TAXON_RANK_PREFIXES`
 are one convention among several. GTDB and SILVA 138 write the root rank as
 ``d__`` rather than ``k__``; SILVA 132 numbers its ranks (``D_0__`` … ``D_6__``);
-MetaPhlAn separates with ``|`` rather than ``;``; Greengenes brackets a contested
-genus as ``[Ruminococcus]``. ``extract_taxon_label`` skips any segment whose
-prefix it does not recognise, so these lose ranks quietly and the lookup then
-misses.
+MetaPhlAn separates with ``|`` rather than ``;``; MGnify v6 and current NCBI
+add a superkingdom (``sk__``) above NCBI's new kingdoms (``k__Bacillati``).
+``extract_taxon_label`` skips any segment whose prefix it does not recognise, so
+these lose ranks quietly and the lookup then misses.
+
+Greengenes brackets are *not* a dialect. ``g__[Ruminococcus]`` is a different
+genus from ``g__Ruminococcus``, and the published vocabulary holds 63 bracketed
+tokens of its own, so brackets are kept exactly as given.
 
 So this module does two things to an input, and reports a third.
 
@@ -131,6 +135,22 @@ _ROOT_ALIASES = ("d__",)
 #: MetaPhlAn's strain/SGB level sits below species and no rank here models it.
 _UNMODELLED_PREFIXES = ("t__",)
 
+#: MGnify v6 and current NCBI write the domain as a superkingdom.
+_SUPERKINGDOM = "sk__"
+
+#: NCBI's kingdoms (2024) sit *below* the domain. This package's ``k__`` is the
+#: domain -- the published vocabulary's seven ``k__`` tokens are all domains -- so
+#: an NCBI kingdom is a rank no rank here models, like ``t__``. Where a label has
+#: no domain of its own, the kingdom's domain stands in for it. Reviewed list;
+#: a kingdom missing here is left as it is, unread, rather than guessed at.
+_NCBI_KINGDOM_DOMAIN = {
+    "Bacillati": "Bacteria", "Pseudomonadati": "Bacteria",
+    "Fusobacteriati": "Bacteria", "Thermotogati": "Bacteria",
+    "Methanobacteriati": "Archaea", "Nanobdellati": "Archaea",
+    "Promethearchaeati": "Archaea", "Thermoproteati": "Archaea",
+    "Metazoa": "Eukaryota", "Fungi": "Eukaryota", "Viridiplantae": "Eukaryota",
+}
+
 _RANK_PREFIX_RE = re.compile(r"^([a-zA-Z]__|D_\d+__)")
 
 
@@ -140,9 +160,16 @@ def normalise_taxonomy(
     """Re-spell one taxonomy string in this package's convention.
 
     Returns ``(label, notes)``, where *notes* name each change made. Only the
-    *spelling* of ranks is touched — delimiter, rank prefix, bracketing,
-    whitespace, and segments at ranks this package does not model. No taxon is
-    renamed, so the result always denotes the same organism as the input.
+    *spelling* of ranks is touched — delimiter, rank prefix, whitespace, and
+    segments at ranks this package does not model. No taxon is renamed, so the
+    result always denotes the same organism as the input. Greengenes brackets
+    are part of a name, not of its spelling, and are kept.
+
+    NCBI's kingdoms (``k__Bacillati``) and MGnify v6's superkingdom (``sk__``)
+    are ranks this package does not model, so *keep_unmodelled* keeps them as
+    given. Otherwise ``sk__X`` becomes the domain ``k__X``, and an NCBI kingdom
+    is dropped below a domain or, where the label has none, replaced by its
+    domain: ``k__Bacillati;p__Bacillota`` reads as ``k__Bacteria;p__Bacillota``.
 
     >>> normalise_taxonomy("k__Bacteria|p__Firmicutes|g__Blautia")[0]
     'k__Bacteria;p__Firmicutes;g__Blautia'
@@ -166,13 +193,11 @@ def normalise_taxonomy(
         notes.append("',' delimiter rewritten to ';'")
 
     out: list[str] = []
+    has_domain = False
     for raw in text.split(";"):
         seg = raw.strip()
         if not seg:
             continue
-        if "[" in seg or "]" in seg:
-            seg = seg.replace("[", "").replace("]", "")
-            notes.append("Greengenes brackets removed")
         for numbered, letter in _NUMBERED_RANKS.items():
             if seg.startswith(numbered):
                 seg = letter + seg[len(numbered):]
@@ -183,6 +208,22 @@ def normalise_taxonomy(
                 seg = "k__" + seg[len(alias):]
                 notes.append(f"root rank {alias!r} rewritten to 'k__'")
                 break
+        if not keep_unmodelled and len(seg) > len(_SUPERKINGDOM) and seg.startswith(_SUPERKINGDOM):
+            seg = "k__" + seg[len(_SUPERKINGDOM):]
+            notes.append("superkingdom 'sk__' rewritten to the domain 'k__'")
+        elif seg.startswith("k__") and seg[3:] in _NCBI_KINGDOM_DOMAIN:
+            # Held as given through restatement detection, like t__: collapsing
+            # "sk__Eukaryota;k__Metazoa" onto "sk__Eukaryota" first would make a
+            # restating child identical to its parent and sum the two.
+            if not keep_unmodelled:
+                if has_domain:
+                    notes.append(f"dropped NCBI kingdom {seg!r}; no rank here models it")
+                    continue
+                domain = _NCBI_KINGDOM_DOMAIN[seg[3:]]
+                notes.append(f"NCBI kingdom {seg!r} read as its domain 'k__{domain}'")
+                seg = f"k__{domain}"
+        if seg.startswith("k__") and len(seg) > 3:
+            has_domain = True
         if seg.startswith(_UNMODELLED_PREFIXES) and not keep_unmodelled:
             # Dropping these early makes a strain label identical to its species
             # label, which hides the restatement between them and then sums the
@@ -307,6 +348,55 @@ def _restatement_mask(matrix, rtol: float = 0.01) -> dict:
     return masks
 
 
+#: Below this share of parent/child cells with the parent covering its
+#: children, data is not nested and nothing in it is a restatement. Measured:
+#: every sample of a MetaPhlAn 4 export scores 100%; seven MGnify v4.1/v5.0 SSU
+#: tables and a v6 study summary score 40-52%.
+NESTED_MIN = 0.9
+
+#: A sample is judged on its own only with at least this many informative
+#: cells. Below it, chance decides: 27 of 144 MGnify infant-gut samples with
+#: fewer than 5 cells scored >= 90%, and none of 3,600+ samples with 10 or more.
+NESTED_MIN_CELLS = 10
+
+
+def _nesting(matrix, rtol: float = 0.01):
+    """``(table share, per-sample verdict)``: is this data nested?
+
+    A cell is a (parent, sample) pair where the parent and its nearest children
+    both hold reads; it is *covered* when the parent is at least the children's
+    sum. A nested export (MetaPhlAn) gives every rank a row holding everything
+    beneath it, so every cell is covered. An export that counts each read once,
+    at the depth it was assigned (MGnify), has no relation between a parent's
+    count and its children's, and a parent equal to its children there is
+    coincidence -- zeroing it deletes real reads. A parent of 0 says nothing
+    either way: nested exporters leave middle ranks empty too.
+
+    Each sample with :data:`NESTED_MIN_CELLS` cells is judged on its own, so a
+    matrix merged from a nested and a flat export is handled per sample; a
+    sample with fewer takes the table's verdict. The table share is None when
+    no parent has a child holding reads, as in a QIIME table collapsed to one
+    level, where nothing can be restated anyway.
+    """
+    import pandas as pd
+
+    values = matrix.astype(float)
+    covered = pd.Series(0, index=values.index)
+    cells = pd.Series(0, index=values.index)
+    for parent, below in _children_by_parent([str(c) for c in values.columns]).items():
+        nearest = min(depth for _, depth in below)
+        children = values[[c for c, depth in below if depth == nearest]].sum(axis=1)
+        held = (children > 0) & (values[parent] > 0)
+        cells += held
+        covered += held & (values[parent] >= children * (1 - rtol))
+    total = int(cells.sum())
+    table = float(covered.sum()) / total if total else None
+    table_nested = table is None or table >= NESTED_MIN
+    own = covered / cells.where(cells > 0)
+    verdict = (own >= NESTED_MIN).where(cells >= NESTED_MIN_CELLS, table_nested)
+    return table, verdict.astype(bool)
+
+
 @dataclass
 class Consolidation:
     """What consolidating a matrix did to it."""
@@ -321,9 +411,10 @@ class Consolidation:
     respelled: dict[str, str] = field(default_factory=dict)
     #: ``kept label -> labels summed into it``, for spellings of one lineage.
     merged: dict[str, list[str]] = field(default_factory=dict)
-    #: ``species label -> strain rows summed into it``. Strains are below the
-    #: ranks this package models; several SGBs of one species become one row.
-    #: Not a spelling difference, so not reported under :attr:`merged`.
+    #: ``lineage -> rows summed into it`` once ranks this package does not
+    #: model were dropped: several SGBs (``t__``) of one species, or a row
+    #: under an NCBI kingdom and its domain-level parent that held reads of its
+    #: own. Not a spelling difference, so not reported under :attr:`merged`.
     folded: dict[str, list[str]] = field(default_factory=dict)
     #: Labels carrying no rank prefix this package reads. Left exactly as they
     #: are: they tokenise as unknown, and guessing at them would be worse.
@@ -337,15 +428,30 @@ class Consolidation:
     #: and kept with their own reads in others. A row that is zero where it was
     #: not restating (the taxon is absent there) is not partial.
     partially_restated: dict[str, list[str]] = field(default_factory=dict)
+    #: Share of parent/child cells where the parent covers its children (see
+    #: :func:`_nesting`); None when no parent has a child holding reads.
+    nesting: float | None = None
+    #: Samples judged not nested -- each row holds its own reads -- where no
+    #: cell was treated as restated.
+    not_nested: list[str] = field(default_factory=list)
+
 
     @property
     def changed(self) -> bool:
         return bool(self.restated or self.respelled or self.merged or self.folded)
 
     def summary(self) -> str:
-        if not (self.changed or self.unreadable or self.left_alone):
+        if not (self.changed or self.unreadable or self.left_alone
+                or self.not_nested):
             return "nothing to consolidate"
         lines: list[str] = []
+        if self.not_nested:
+            lines.append(
+                f"{len(self.not_nested)} sample(s) are not nested: a parent covers "
+                f"its children in only {self.nesting:.0%} of cases across the "
+                "table, so each row holds its own reads and none was treated as "
+                "restated there"
+            )
         if self.restated:
             lines.append(
                 f"dropped {len(self.restated)} restated row(s) carrying up to "
@@ -366,8 +472,9 @@ class Consolidation:
                          "they spell differently")
         if self.folded:
             n = sum(len(v) for v in self.folded.values())
-            lines.append(f"summed {n} strain row(s) into the {len(self.folded)} "
-                         "species they belong to (no rank here models strains)")
+            lines.append(f"summed {n} row(s) into the {len(self.folded)} lineage(s) "
+                         "they belong to, after dropping ranks no rank here models "
+                         "(strains, NCBI kingdoms)")
         if self.partially_restated:
             n = len(self.partially_restated)
             lines.append(
@@ -405,10 +512,14 @@ def consolidate(matrix, *, drop_restated: bool = True, respell: bool = True):
        parent is compared once against its children rather than once per
        spelling. Detecting first left a split parent matching neither child sum,
        which made the function non-idempotent.
-    3. Find restatement **per sample**, not per column.
+    3. Decide which samples are nested at all (:func:`_nesting`). Where not --
+       an export that counts each read once, at its assigned depth -- skip
+       steps 3-4: a parent equal to its children there is coincidence.
+       Elsewhere find restatement **per sample**, not per column.
     4. Zero only the cells that restate. A column is removed only if it is zero
        everywhere.
-    5. Drop ``t__`` from what remains and sum any duplicates that creates.
+    5. Drop ``t__`` and NCBI kingdoms from what remains, and sum any duplicates
+       that creates. Both are held until now for the same reason as step 1.
 
     Restatement is a property of a cell: the same column can restate in one
     sample and hold reads assigned only that far in another, and no column-level
@@ -437,12 +548,19 @@ def consolidate(matrix, *, drop_restated: bool = True, respell: bool = True):
         merged = {k: v for k, v in groups.items() if len(v) > 1}
         work = work.T.groupby(level=0).sum().T
 
-    # 3 + 4. zero the restating cells only
+    # 3 + 4. zero the restating cells only -- in a nested table. One that
+    # counts each read once has no restatements, only coincidences.
     restated: list[str] = []
     partially_restated: dict[str, list[str]] = {}
     share = 0.0
+    nesting, nested = _nesting(work)
+    not_nested = [str(i) for i in nested.index[~nested]] if drop_restated else []
     if drop_restated:
-        masks = _restatement_mask(work)
+        masks = {}
+        for col, mask in _restatement_mask(work).items():
+            mask = mask & nested
+            if bool(mask.any()):
+                masks[col] = mask
         if masks:
             totals = work.sum(axis=1)
             removed = sum((work[col].where(mask, 0.0) for col, mask in masks.items()),
@@ -490,6 +608,7 @@ def consolidate(matrix, *, drop_restated: bool = True, respell: bool = True):
         restated=restated, restated_share=share, respelled=respelled,
         merged=merged, folded=folded, unreadable=unreadable,
         left_alone=left_alone, partially_restated=partially_restated,
+        nesting=nesting, not_nested=not_nested,
     )
 
 
@@ -571,8 +690,11 @@ def translate(
 ) -> tuple[str, str]:
     """Find the token in *vocab* that stands for *label*, and say how.
 
-    Returns ``(token, how)`` with *how* one of ``exact``, ``renamed``,
-    ``renamed_back`` or ``""`` when nothing matches.
+    Returns ``(token, how)`` with *how* one of ``exact``, ``respelled`` (spaces
+    and underscores), ``renamed``, ``renamed_back`` or ``""`` when nothing
+    matches. ``exact`` means after :func:`normalise_taxonomy`, so a label can be
+    ``exact`` here and still read as unknown by the tokenizer as given; that is
+    what :func:`translate_matrix` rewrites.
 
     The direction is the point. A vocabulary is fixed when the model is trained,
     so it is the target language and may well be out of date: if the corpus said
@@ -594,6 +716,11 @@ def translate(
         return token, "exact"
 
     prefix, name = token[:3], token[3:]
+    # Spelling only: SILVA writes "Candidatus Soleaferrea" where the vocabulary
+    # holds "Candidatus_Soleaferrea". Tried before renames, which change names.
+    for variant in (name.replace(" ", "_"), name.replace("_", " ")):
+        if variant != name and prefix + variant in vocab:
+            return prefix + variant, "respelled"
     at_rank = PREFIX_TO_RANK.get(prefix, rank)
     # GTDB writes a species as Genus_species; the table is keyed on spaces. The
     # separator the vocabulary uses is preserved in whatever is returned.
@@ -612,7 +739,15 @@ def translate(
     hits = present((forward, forward.replace(" ", "_"))) if forward else []
     how = "renamed"
     if not hits:
-        back = _reverse_renames().get(at_rank, {}).get(lookup, [])
+        # From the taxon's current name, not only the label's own: SILVA 138's
+        # p__Actinobacteriota and the vocabulary's p__Actinobacteria are both
+        # superseded names of Actinomycetota, and neither renames to the other.
+        # The table maps every old name straight to the current one, so one step
+        # forward and one back is the longest chain there is.
+        reverse = _reverse_renames().get(at_rank, {})
+        back = list(reverse.get(lookup, []))
+        if forward:
+            back += [old for old in reverse.get(forward.lower(), []) if old != lookup]
         hits = present([sp for old in back for sp in
                         (old.capitalize(), old, old.capitalize().replace(" ", "_"),
                          old.replace(" ", "_"))])
@@ -663,32 +798,117 @@ def vocab_collisions(vocab, *, ranks=None) -> dict[str, list[str]]:
     return {k: sorted({k, *v}) for k, v in groups.items()}
 
 
+def _reads(label: str, vocab, rank: str, fallback_to_higher_rank: bool) -> str | None:
+    """The token the tokenizer reads from *label* as given, or None for unknown.
+
+    Mirrors ``TaxonomicTokenizer._convert_token_to_id``: a label that is itself
+    a token is read as one; otherwise the rank segment is extracted and looked
+    up. Coverage is measured with this, never with :func:`translate`'s *how*,
+    because ``exact`` there means exact *after* normalising.
+    """
+    label = str(label).strip()
+    if label in vocab:
+        return label
+    segment = extract_taxon_label(label, rank, fallback_to_higher_rank)
+    return segment if segment in vocab else None
+
+
+def _emit(label: str, token: str, rank: str, fallback_to_higher_rank: bool) -> str | None:
+    """*label* rewritten so the tokenizer reads *token*, keeping its lineage.
+
+    The normalised label with the segment at *token*'s rank replaced, or None
+    if the result would not read as *token*. Never a bare token: two lineages
+    that reach one token must stay two lineages (see :func:`translate_matrix`).
+    """
+    segments = [seg for seg in normalise_taxonomy(label)[0].split(";") if seg]
+    for i in range(len(segments) - 1, -1, -1):
+        if segments[i][:3] == token[:3]:
+            segments[i] = token
+            break
+    else:
+        return None
+    out = ";".join(segments)
+    return out if extract_taxon_label(out, rank, fallback_to_higher_rank) == token else None
+
+
+def _same_lineage(a: str, b: str) -> bool:
+    """Whether *a* and *b* name one lineage: the same deepest rank and name,
+    and no rank where both hold a segment and the segments differ."""
+    sa = _readable_segments(normalise_taxonomy(a)[0])
+    sb = _readable_segments(normalise_taxonomy(b)[0])
+    if not sa or not sb or sa[-1] != sb[-1]:
+        return False
+    by_rank = {seg[:3]: seg for seg in sb}
+    return all(by_rank.get(seg[:3], seg) == seg for seg in sa)
+
+
+def _merge_targets(rewritten: dict[str, str], readable: list[str]) -> dict[str, str]:
+    """``label -> column it ends up in``, for labels rewritten by translation.
+
+    A rewritten label joins another column only when the two are one lineage:
+    identical after the rewrite, or exactly one *readable* column matches it at
+    the same deepest rank with no conflicting rank. Anything less certain stays
+    its own column -- a genus-only alias must not swallow the species rows under
+    that genus, and two lineages that share a token are two observations of it.
+    """
+    out: dict[str, str] = {}
+    for label, emitted in rewritten.items():
+        if emitted in readable:
+            out[label] = emitted
+            continue
+        matches = [other for other in readable if _same_lineage(emitted, other)]
+        out[label] = matches[0] if len(matches) == 1 else emitted
+    return out
+
+
 def translate_matrix(matrix, vocab, *, rank: str = "genus",
                      fallback_to_higher_rank: bool = True):
-    """Rewrite a matrix's labels into the spellings *vocab* holds.
+    """Rewrite a matrix's labels so the tokenizer reads the spellings *vocab* holds.
 
     :func:`audit_coverage` reports what translating would reach, but nothing in
     the model path applies it: the tokenizer does an exact lookup and knows
     nothing about renames. This is how you make the model actually see the
     difference, before :func:`~waypoint_bio.abundance_matrix.matrix_to_waypoint_df`.
 
-    Labels that already match, or that nothing can reach, are left exactly as
-    they are, so the result is never less encodable than the input. Returns
-    ``(matrix, {original: token})`` for those that changed.
+    A label the tokenizer already reads is left exactly as it is. Any other
+    label that :func:`translate` resolves is rewritten -- including one that is
+    ``exact`` only after normalising, such as ``...;f__Lachnospiraceae;g__``,
+    whose empty genus reads as unknown as given. The rewrite keeps the lineage
+    and replaces one segment; it never collapses a label to a bare token.
+
+    Two columns are summed only when they are one lineage: identical after the
+    rewrite, or a rewritten label that matches exactly one other column at the
+    same deepest rank with no conflicting rank (``p__Bacillota`` beside
+    ``k__Bacteria;p__Firmicutes``). Distinct lineages that merely reach the same
+    token stay separate, as they did in training, where repeated tokens are
+    scored one by one.
+
+    Returns ``(matrix, {original: token})`` for the labels that changed.
     """
+    labels = [str(c) for c in matrix.columns]
     changed: dict[str, str] = {}
-    rename: dict[str, str] = {}
-    for label in (str(c) for c in matrix.columns):
-        token, how = translate(label, vocab, rank=rank,
-                               fallback_to_higher_rank=fallback_to_higher_rank)
-        if token and how != "exact":
+    rewritten: dict[str, str] = {}
+    for label in labels:
+        if _reads(label, vocab, rank, fallback_to_higher_rank) is not None:
+            continue
+        token, _how = translate(label, vocab, rank=rank,
+                                fallback_to_higher_rank=fallback_to_higher_rank)
+        if not token:
+            continue
+        out = _emit(label, token, rank, fallback_to_higher_rank)
+        if out is not None and out != label:
+            rewritten[label] = out
             changed[label] = token
-            rename[label] = token
-    if not rename:
+    if not rewritten:
         return matrix, {}
-    out = matrix.rename(columns=lambda c: rename.get(str(c), str(c)))
+
+    readable = [label for label in labels if label not in rewritten
+                and _reads(label, vocab, rank, fallback_to_higher_rank) is not None]
+    final = {label: label for label in labels}
+    final.update(_merge_targets(rewritten, readable))
+    out = matrix.rename(columns=lambda c: final[str(c)])
     if out.columns.duplicated().any():
-        out = out.T.groupby(level=0).sum().T
+        out = out.T.groupby(level=0, sort=False).sum().T
     return out, changed
 
 
@@ -784,24 +1004,29 @@ def audit_coverage(
     n_ok = 0
     for label, weight in totals.items():
         share = float(weight) / grand
+        if _reads(str(label), vocab, rank, fallback_to_higher_rank) is not None:
+            addressable_after_translation += share
+            exact_share += share
+            n_ok += 1
+            continue
         token, how = translate(
             str(label), vocab, rank=rank,
             fallback_to_higher_rank=fallback_to_higher_rank,
         )
-        if not token:
+        # Counted only if the label translate_matrix would emit actually reads
+        # as that token: what the model receives, not what translate claims.
+        emitted = _emit(str(label), token, rank, fallback_to_higher_rank) if token else None
+        if emitted is None or _reads(emitted, vocab, rank, fallback_to_higher_rank) != token:
             if share > 0:
                 unknown[str(label)] = share
             continue
         addressable_after_translation += share
         n_ok += 1
-        if how == "exact":
-            exact_share += share
-        else:
-            rescued_share += share
-            rescued[str(label)] = token
-            if how.endswith("_ambiguous"):
-                ambiguous[str(label)] = token
-                ambiguous_share += share
+        rescued_share += share
+        rescued[str(label)] = token
+        if how.endswith("_ambiguous"):
+            ambiguous[str(label)] = token
+            ambiguous_share += share
 
     return CoverageReport(
         rank=rank, addressable_after_translation=addressable_after_translation, exact=exact_share,

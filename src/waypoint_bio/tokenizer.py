@@ -184,8 +184,11 @@ class TaxonomicTokenizer(PreTrainedTokenizer):
         return dict(self._token_to_id)
 
 
-def load_tokenizer(model_path: str):
+def load_tokenizer(model_path: str, revision: str | None = None):
     """Load a tokenizer for a Waypoint model from a local dir or the HF Hub.
+
+    *revision* pins a Hub checkpoint to a commit, branch or tag, so a coverage
+    figure can name exactly which vocabulary it was measured against.
 
     Tries ``AutoTokenizer.from_pretrained`` first (works for HF Hub checkpoints
     that bundle remote code via ``auto_map``) and falls back to constructing
@@ -196,6 +199,7 @@ def load_tokenizer(model_path: str):
     from transformers import AutoTokenizer
 
     try:
-        return AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+        return AutoTokenizer.from_pretrained(
+            model_path, trust_remote_code=True, revision=revision)
     except (AttributeError, ValueError, OSError):
-        return TaxonomicTokenizer.from_pretrained(model_path)
+        return TaxonomicTokenizer.from_pretrained(model_path, revision=revision)
