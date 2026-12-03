@@ -315,11 +315,19 @@ Two things are consolidated, and neither renames a taxon:
   composition in which each parent dilutes its own children. These cells are zeroed
   *per sample*, because the same column can restate in one sample and hold reads
   the classifier placed at that rank and no deeper in another, which is valid data.
+  This applies only to nested data. Many exports, MGnify's among them, count each
+  read once, at the depth it was assigned, so a parent row holds only its own reads
+  and is unrelated to its children. A sample is treated as nested only if its
+  parents cover their children in at least 90% of cases (judged across the table
+  when a sample has fewer than 10 parent/child pairs to go on). Elsewhere nothing
+  is zeroed, and the report says so.
 - **Spellings of one lineage.** `k__Bacteria|p__Firmicutes` and
   `k__Bacteria;p__Firmicutes` are the same reads written two ways, so they are
   re-spelled to one convention and summed. SILVA's `D_0__`…`D_6__` prefixes, GTDB's
-  `d__` root rank, Greengenes brackets and MetaPhlAn's `t__` strain level are all
-  handled.
+  `d__` root rank, MGnify v6's `sk__` superkingdom, NCBI's kingdoms
+  (`k__Bacillati` reads as its domain, `k__Bacteria`) and MetaPhlAn's `t__` strain
+  level are all handled. Greengenes brackets are kept: `g__[Ruminococcus]` is a
+  different genus from `g__Ruminococcus`, and the vocabulary holds both.
 
 Nomenclature is a separate matter, because the right answer depends on the
 checkpoint rather than the file: a vocabulary is fixed at training time and may
@@ -328,6 +336,7 @@ much of a profile a given checkpoint can address, and `translate_matrix` to rewr
 labels into the spellings that checkpoint holds. Neither is applied automatically —
 the tokenizer does an exact lookup — so `audit_coverage` reports what the model
 reaches as given *and* what it would reach after translating.
+`waypoint align` (below) does both from the command line.
 
 ### Using the converter from Python
 
@@ -340,6 +349,63 @@ df.to_parquet("my_dataset.parquet")
 # df has columns: 'Taxa' (list[str]) and 'Relative Abundances' (list[float]),
 # indexed by sample ID. Feed it to MicrobiomePretrainingDataset /
 # MicrobiomeBenchmarkDataset directly, or save it for the CLI scripts.
+```
+
+## Checking coverage before analysis
+
+A checkpoint reads one token per taxon from a vocabulary fixed when it was trained.
+Whatever in your table does not reach a token is read as unknown and tells the model
+nothing, so check how much of your data a checkpoint can read before you embed or
+fine-tune on it:
+
+```bash
+# Report only: how much of each sample does this checkpoint read?
+waypoint align --input my_table.tsv \
+    --checkpoint outpost-bio/Waypoint-170m@eb7d87184a73d5c0475379c408c7412cd0514678 \
+    --report_only
+
+# Align and export: writes the dataset plus per-sample and per-label coverage
+waypoint align --input my_table.tsv \
+    --checkpoint outpost-bio/Waypoint-170m@eb7d87184a73d5c0475379c408c7412cd0514678 \
+    --output my_table.aligned.parquet
+```
+
+Pin the checkpoint with `@revision` so the figures name the exact vocabulary they
+were measured against. The report shows coverage as given, after consolidation, and
+after each recovery step, as the mean over samples, pooled over all samples, and for
+the worst sample:
+
+| Step | What it does | Default |
+|---|---|---|
+| exact | Labels the tokenizer already reads. Never changed. | always |
+| respelled | Dialect and spelling differences (`\|`, `D_n__`, `d__`, `sk__`, NCBI kingdoms, empty rank segments, spaces versus underscores) | on |
+| renamed | NCBI renames, in whichever direction the checkpoint needs, including chains such as `p__Actinobacteriota` → `p__Actinobacteria` | on |
+| family fallback | A label that reaches no token goes to its nearest ancestor the vocabulary holds, no higher than `--fallback_cap` (family). Lower resolution, so it is shown but not applied unless you pass `--family_fallback` | off |
+
+When the input holds read counts, the report also gives each sample's read depth
+and how many samples fall under 1,000 reads. The model never sees depth (it takes
+relative abundances), but a coverage figure or a composition built on a handful of
+reads means little, so check the shallow samples before relying on them.
+
+It then lists the unmatched taxa that carry the most abundance, with what the
+fallback would give each one. Chloroplast and mitochondria reads are left as they
+are and never sent to a fallback.
+
+The exported dataset keeps one entry per lineage. Two lineages that reach the same
+token stay two entries, as they were in training; only spellings of one lineage are
+summed. Empty samples are kept as empty rows. `<stem>.coverage.tsv` has coverage
+per sample at each step (and read depth, for counts), so you can drop samples the
+checkpoint barely reads or that have too few reads.
+`<stem>.labels.tsv` has each label, the token it reached, how it reached it, and its
+share.
+
+From Python, pass the vocabulary directly (no transformers needed):
+
+```python
+from waypoint_bio.align import align_table
+result = align_table(matrix, tokenizer.get_vocab(), family_fallback=False)
+print(result.summary())
+df = result.to_waypoint_df()
 ```
 
 ## Benchmark Tasks

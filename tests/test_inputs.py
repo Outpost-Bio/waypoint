@@ -49,7 +49,10 @@ FLAT = pd.DataFrame(
          "k__Bacteria;p__Firmicutes;g__Blautia"),
         ("d__Bacteria;p__Bacillota;g__Blautia", "k__Bacteria;p__Bacillota;g__Blautia"),
         ("k__Bacteria; p__Firmicutes; g__[Ruminococcus]",
-         "k__Bacteria;p__Firmicutes;g__Ruminococcus"),
+         "k__Bacteria;p__Firmicutes;g__[Ruminococcus]"),
+        ("sk__Bacteria;k__Bacillati;p__Bacillota", "k__Bacteria;p__Bacillota"),
+        ("k__Bacillati;p__Bacillota", "k__Bacteria;p__Bacillota"),
+        ("sk__Eukaryota;k__", "k__Eukaryota"),
     ],
 )
 def test_dialects_are_respelled_into_this_packages_convention(given, expected):
@@ -489,29 +492,41 @@ def test_a_comma_joined_lineage_now_reaches_the_vocabulary():
     assert audit_coverage(m, _Vocab(["g__Blautia"]), rank="genus").addressable_after_translation == 1.0
 
 
+def _merged_nested_and_flat(n=12):
+    """s1 from a nested export, s2 from one that counts each read once.
+
+    Twelve phyla with two genera each, so each sample has enough parent/child
+    cells to be judged on its own (NESTED_MIN_CELLS).
+    """
+    cols = {}
+    for i in range(n):
+        phylum = f"k__Bacteria;p__P{i}"
+        cols[phylum] = [100.0, 5.0 + i]                      # s1 restates, s2 own reads
+        cols[phylum + f";g__G{i}a"] = [60.0, 40.0]
+        cols[phylum + f";g__G{i}b"] = [40.0, 30.0]
+    return pd.DataFrame(cols, index=["s1", "s2"])
+
+
 def test_restatement_is_resolved_per_sample_not_per_column():
     # A matrix merged from a nested export and a flat one restates in some
     # samples and not others. Zeroing the whole column would delete valid
     # phylum-only abundance; keeping it would leave a double-count. Neither is
     # a threshold question, which is why the earlier share-based version was
     # wrong whatever threshold it used.
-    partial = pd.DataFrame(
-        {"k__Bacteria;p__Firmicutes": [100.0, 50.0],
-         "k__Bacteria;p__Firmicutes;g__Blautia": [60.0, 60.0],
-         "k__Bacteria;p__Firmicutes;g__Roseburia": [40.0, 40.0]},
-        index=["s1", "s2"],
-    )
-    out, r = consolidate(partial)
-    assert r.restated == ["k__Bacteria;p__Firmicutes"]
-    assert out.loc["s1", "k__Bacteria;p__Firmicutes"] == 0.0   # restated here
-    assert out.loc["s2", "k__Bacteria;p__Firmicutes"] == 50.0  # assigned only that far
-    assert r.partially_restated == {"k__Bacteria;p__Firmicutes": ["s1"]}
+    out, r = consolidate(_merged_nested_and_flat())
+    assert "k__Bacteria;p__P0" in r.restated
+    assert out.loc["s1", "k__Bacteria;p__P0"] == 0.0   # restated here
+    assert out.loc["s2", "k__Bacteria;p__P0"] == 5.0   # assigned only that far
+    assert r.partially_restated["k__Bacteria;p__P0"] == ["s1"]
+    assert r.not_nested == ["s2"]
     assert "only some samples" in r.summary()
 
 
 def test_one_restating_sample_costs_only_that_sample():
-    # A single coincidence cannot condemn the column any more; it zeroes one
-    # cell, and every other sample keeps its value.
+    # A table that counts each read once (MGnify) has no restatements, only
+    # coincidences: a parent that happens to equal its children here is reads
+    # of its own, and zeroing it deleted them. Found on real MGnify v5 tables,
+    # where it removed up to 16,373 reads from one 72,216-read sample.
     mostly_flat = pd.DataFrame(
         {"k__Bacteria;p__Firmicutes": [100.0, 7.0, 3.0, 9.0],
          "k__Bacteria;p__Firmicutes;g__Blautia": [60.0, 60.0, 60.0, 60.0],
@@ -519,8 +534,16 @@ def test_one_restating_sample_costs_only_that_sample():
         index=list("abcd"),
     )
     out, r = consolidate(mostly_flat)
-    assert list(out["k__Bacteria;p__Firmicutes"]) == [0.0, 7.0, 3.0, 9.0]
-    assert r.partially_restated == {"k__Bacteria;p__Firmicutes": ["a"]}
+    assert list(out["k__Bacteria;p__Firmicutes"]) == [100.0, 7.0, 3.0, 9.0]
+    assert r.restated == []
+    assert r.not_nested == list("abcd")
+    assert "not nested" in r.summary()
+
+
+def test_a_nested_export_is_still_recognised_as_nested():
+    out, r = consolidate(NESTED)
+    assert r.nesting == pytest.approx(1.0)
+    assert r.not_nested == []
 
 
 def test_unanimous_restatement_is_not_reported_as_partial():
@@ -626,7 +649,8 @@ def test_translate_matrix_is_how_the_model_actually_sees_a_rename():
     vocab = {"p__Firmicutes", "g__Blautia"}
     m = pd.DataFrame({"k__Bacteria;p__Bacillota": [1.0]}, index=["s1"])
     out, changed = translate_matrix(m, vocab, rank="phylum")
-    assert list(out.columns) == ["p__Firmicutes"]
+    # The lineage is kept; only the segment the tokenizer reads is rewritten.
+    assert list(out.columns) == ["k__Bacteria;p__Firmicutes"]
     assert changed == {"k__Bacteria;p__Bacillota": "p__Firmicutes"}
 
 
@@ -888,3 +912,134 @@ def test_strains_summed_into_their_species_are_reported_as_folded():
     assert what.merged == {}
     assert what.folded == {S: [S + ";t__SGB1", S + ";t__SGB2"]}
     assert "strain" in what.summary()
+
+
+# ── what the model receives, not what translate claims ───────────────────────
+# Found testing benchmark v1 tasks 3-8 (taxon_renames_v1_findings.pdf) and in
+# review of the token-alignment plan.
+
+def test_a_greengenes_bracketed_genus_keeps_its_own_token():
+    # [Ruminococcus] is a Lachnospiraceae genus; Ruminococcus is another taxon.
+    # The published vocabulary holds both, so stripping the brackets sent reads
+    # to the wrong embedding and still counted them as matched.
+    lab = "k__Bacteria;p__Firmicutes;f__Lachnospiraceae;g__[Ruminococcus]"
+    vocab = {"g__[Ruminococcus]", "g__Ruminococcus"}
+    assert translate(lab, vocab) == ("g__[Ruminococcus]", "exact")
+    out, _ = consolidate(pd.DataFrame({lab: [1.0]}, index=["s1"]))
+    assert list(out.columns) == [lab]
+
+
+def test_a_bracketed_genus_and_the_plain_genus_are_never_summed():
+    m = pd.DataFrame({
+        "k__Bacteria;p__Firmicutes;f__Lachnospiraceae;g__[Ruminococcus]": [0.3],
+        "k__Bacteria;p__Firmicutes;f__Ruminococcaceae;g__Ruminococcus": [0.7],
+    }, index=["s1"])
+    out, what = consolidate(m)
+    assert out.shape[1] == 2
+    assert what.merged == {}
+
+
+def test_a_bracketed_genus_missing_from_the_vocab_does_not_fall_back_to_the_plain_genus():
+    lab = "k__Bacteria;f__Lachnospiraceae;g__[Ruminococcus]"
+    assert translate(lab, {"g__Ruminococcus"}) == ("", "")
+
+
+def test_translate_matrix_rewrites_a_label_that_is_exact_only_after_normalising():
+    # translate() reads "...;g__" as its family once the empty genus is dropped
+    # and calls that exact; the tokenizer reads the label as given and finds
+    # "g__", which is unknown. The emitted column is what counts.
+    from waypoint_bio.inputs import translate_matrix
+
+    lab = "k__Bacteria;p__Firmicutes;f__Lachnospiraceae;g__"
+    out, changed = translate_matrix(pd.DataFrame({lab: [1.0]}), {"f__Lachnospiraceae"})
+    assert list(out.columns) == ["k__Bacteria;p__Firmicutes;f__Lachnospiraceae"]
+    assert changed == {lab: "f__Lachnospiraceae"}
+
+
+def test_the_audit_counts_as_exact_only_what_the_tokenizer_reads_as_given():
+    lab = "k__Bacteria;p__Firmicutes;f__Lachnospiraceae;g__"
+    r = audit_coverage(pd.DataFrame({lab: [1.0]}, index=["s1"]),
+                       _Vocab(["f__Lachnospiraceae"]), rank="genus")
+    assert r.exact == 0.0
+    assert r.addressable_after_translation == pytest.approx(1.0)
+
+
+def test_two_spellings_of_one_lineage_are_summed_once_translated():
+    from waypoint_bio.inputs import renames, translate_matrix
+
+    if not renames():
+        pytest.skip("rename table not built")
+    m = pd.DataFrame({"p__Bacillota": [0.2], "k__Bacteria;p__Firmicutes": [0.3]},
+                     index=["s1"])
+    out, _ = translate_matrix(m, {"p__Firmicutes"}, rank="phylum")
+    assert list(out.columns) == ["k__Bacteria;p__Firmicutes"]
+    assert out.loc["s1"].sum() == pytest.approx(0.5)
+
+
+def test_distinct_lineages_that_share_a_token_stay_separate():
+    # Repeated tokens are ordinary model input: training scores each one.
+    from waypoint_bio.inputs import translate_matrix
+
+    m = pd.DataFrame({
+        "k__Bacteria;p__Firmicutes;f__Lachnospiraceae;g__": [0.4],
+        "k__Bacteria;p__Other;f__Lachnospiraceae": [0.6],
+    }, index=["s1"])
+    out, _ = translate_matrix(m, {"f__Lachnospiraceae"})
+    assert out.shape[1] == 2
+
+
+def test_a_rewritten_label_that_is_the_same_lineage_is_summed():
+    from waypoint_bio.inputs import translate_matrix
+
+    m = pd.DataFrame({
+        "k__Bacteria;f__Lachnospiraceae;g__": [0.4],
+        "k__Bacteria;p__Firmicutes;f__Lachnospiraceae": [0.6],
+    }, index=["s1"])
+    out, _ = translate_matrix(m, {"f__Lachnospiraceae"})
+    assert list(out.columns) == ["k__Bacteria;p__Firmicutes;f__Lachnospiraceae"]
+
+
+def test_a_genus_alias_never_merges_into_species_rows_below_it():
+    from waypoint_bio.inputs import translate_matrix
+
+    m = pd.DataFrame({
+        "k__Bacteria;g__Candidatus Soleaferrea": [0.2],
+        "k__Bacteria;g__Candidatus_Soleaferrea;s__a": [0.4],
+        "k__Bacteria;g__Candidatus_Soleaferrea;s__b": [0.4],
+    }, index=["s1"])
+    out, _ = translate_matrix(m, {"g__Candidatus_Soleaferrea"})
+    assert out.shape[1] == 3
+
+
+def test_spaces_and_underscores_are_tried_at_every_rank():
+    v = {"g__Candidatus_Soleaferrea", "f__Some family"}
+    assert translate("k__Bacteria;g__Candidatus Soleaferrea", v) == (
+        "g__Candidatus_Soleaferrea", "respelled")
+    assert translate("k__Bacteria;f__Some_family", v, rank="family") == (
+        "f__Some family", "respelled")
+
+
+def test_renames_chain_through_the_current_name():
+    # SILVA 138's p__Actinobacteriota and the vocabulary's p__Actinobacteria are
+    # both superseded names of Actinomycetota; neither renames to the other.
+    from waypoint_bio.inputs import renames
+
+    if not renames():
+        pytest.skip("rename table not built")
+    assert translate("k__Bacteria;p__Actinobacteriota", {"p__Actinobacteria"},
+                     rank="phylum") == ("p__Actinobacteria", "renamed_back")
+
+
+def test_an_ncbi_kingdom_reads_as_its_domain():
+    assert translate("k__Bacillati", {"k__Bacteria"}) == ("k__Bacteria", "exact")
+
+
+def test_an_ncbi_kingdom_is_held_through_restatement_detection():
+    # Collapsing the kingdom first makes a restating child identical to its
+    # parent, and the two are summed: 40 + 40 = 80.
+    parent, child = "sk__Eukaryota", "sk__Eukaryota;k__Metazoa"
+    m = pd.DataFrame({parent: [40.0, 40.0], child: [40.0, 10.0]}, index=["s1", "s2"])
+    out, _ = consolidate(m)
+    assert list(out.columns) == ["k__Eukaryota"]
+    assert out.loc["s1", "k__Eukaryota"] == pytest.approx(40.0)   # restated
+    assert out.loc["s2", "k__Eukaryota"] == pytest.approx(50.0)   # own reads kept
