@@ -73,8 +73,9 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         help=(
             "Matrix layout. 'samples_as_rows': rows = samples, columns = taxa. "
             "'taxa_as_rows': rows = taxa, columns = samples (first column is the "
-            "taxonomy lineage; MGnify-style). 'auto' (default): detected from "
-            "the first column header."
+            "taxonomy lineage; MGnify-style, merged MetaPhlAn). 'auto' (default): "
+            "detected from whether the first column or the headers hold "
+            "taxonomy lineages."
         ),
     )
     parser.add_argument(
@@ -92,6 +93,13 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "--no_normalize",
         action="store_true",
         help="Skip row-normalization to relative abundances (use if your matrix already holds relative abundances).",
+    )
+    parser.add_argument(
+        "--no_consolidate",
+        action="store_true",
+        help="Do not collapse the matrix onto one row per lineage first. Leaves "
+             "rows whose reads are restated by their own children, which "
+             "normalise to a composition in which parents dilute their children.",
     )
     parser.add_argument(
         "--keep_zeros",
@@ -119,6 +127,13 @@ def run(args: argparse.Namespace) -> None:
         metadata = _load_metadata(Path(args.metadata))
         print(f"  columns: {list(metadata.columns)}")
 
+    if not args.no_consolidate:
+        from waypoint_bio.inputs import consolidate
+
+        matrix, what = consolidate(matrix)
+        print(f"Consolidating taxonomy ...\n  {what.summary()}")
+        print(f"  shape now: {matrix.shape[0]} samples x {matrix.shape[1]} taxa")
+
     print("Converting to waypoint format ...")
     df = matrix_to_waypoint_df(
         matrix,
@@ -126,6 +141,7 @@ def run(args: argparse.Namespace) -> None:
         normalize=not args.no_normalize,
         drop_zeros=not args.keep_zeros,
         metadata=metadata,
+        consolidate=False,   # done above, where it is reported to stdout
     )
 
     output_path.parent.mkdir(parents=True, exist_ok=True)

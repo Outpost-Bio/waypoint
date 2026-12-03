@@ -1,0 +1,34 @@
+# Guards for the NCBI rename derivation, read by scripts/build_taxon_renames.py
+# (--check) and by the test suite. A fixture rather than configuration: each
+# entry pins a trap that has actually bitten, so editing one to make a build
+# pass removes a guard rather than configuring anything.
+#
+# expected: (rank, superseded name, the current name it must resolve to)
+#   firmicutes is reachable only through NCBI's `genbank common name` class,
+#   unlike every other renamed phylum, which are proper synonyms.
+#   The species entries carry nomenclatural authority in the source record, so
+#   they also pin the authority-stripping.
+expected:
+  - [phylum,  firmicutes,              Bacillota]
+  - [phylum,  bacteroidetes,           Bacteroidota]
+  - [phylum,  proteobacteria,          Pseudomonadota]
+  - [phylum,  actinobacteria,          Actinomycetota]
+  - [species, clostridium difficile,   Clostridioides difficile]
+  - [species, bacteroides vulgatus,    Phocaeicola vulgatus]
+  - [species, prevotella copri,        Segatella copri]
+  - [species, ruminococcus gnavus,     Mediterraneibacter gnavus]
+
+# forbidden: (rank, name) that must never appear as a rename key.
+#   The first three are vernacular living in the same NCBI name class as
+#   firmicutes. The genus entries are names still in use: NCBI lists them on the
+#   record of a genus split out of them, which is not a rename of the parent.
+forbidden:
+  - [phylum, low g+c gram-positive bacteria]
+  - [phylum, clostridial firmicutes]
+  - [phylum, bacteria]
+  - [genus,  bacillus]
+  - [genus,  leuconostoc]
+  - [genus,  clostridium]
+  - [genus,  lactobacillus]
+  - [genus,  ruminococcus]
+  - [genus,  eubacterium]

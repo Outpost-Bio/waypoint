@@ -283,8 +283,10 @@ waypoint pretrain --data examples/abundance_matrix.parquet --model_config config
 | `--orientation` | Layout | Example |
 |---|---|---|
 | `samples_as_rows` | Rows = samples, columns = taxa, first column = sample ID. | A CSV exported from a phyloseq OTU table. |
-| `taxa_as_rows` | Rows = taxa, columns = samples, first column = taxonomy lineage. | MGnify amplicon abundance TSVs. |
-| `auto` (default) | Detected from the first column header (treated as `taxa_as_rows` if the header is `taxonomy`, `lineage`, `taxon`, `otu`, or `#otu id`). | |
+| `taxa_as_rows` | Rows = taxa, columns = samples, first column = taxonomy lineage. | MGnify amplicon abundance TSVs; merged MetaPhlAn tables. |
+| `auto` (default) | Detected from the content: `taxa_as_rows` if most first-column values are lineages (`k__`, `d__`, `sk__`, `D_0__` …), `samples_as_rows` if most column headers are. For bare names, falls back to the first header (`taxonomy`, `lineage`, `taxon`, `otu`, `#otu id` or `clade_name` mean `taxa_as_rows`). | |
+
+Leading `#` comment lines without a delimiter, such as MetaPhlAn's `#mpa_v…` database line, are skipped. An explicit `--orientation` that the file clearly contradicts stops with an error instead of reading taxa as samples.
 
 Taxa identifiers should be **full lineage strings** (`k__Bacteria; p__Firmicutes; … ; g__Lactobacillus`) so the tokenizer can extract whichever rank the model was trained at (genus by default) and fall back to a higher rank when a lineage is shorter. If your column / row headers are bare names instead (e.g. just `Lactobacillus`), pass `--taxonomy_format genus` (or `species`, `family`, …) to prefix them with the rank tag — but be aware this disables higher-rank fallback.
 
@@ -294,9 +296,47 @@ Taxa identifiers should be **full lineage strings** (`k__Bacteria; p__Firmicutes
 |---|---|---|
 | `--no_normalize` | off | Skip row-normalization (use if the matrix already holds relative abundances). |
 | `--keep_zeros` | off | Keep zero-abundance entries in each sample's lists. |
+| `--no_consolidate` | off | Skip the taxonomy consolidation described below. |
 | `--metadata PATH` | none | CSV/TSV/parquet of per-sample metadata (indexed by sample ID); columns are merged into the output for use as labels/targets. |
 
 A tiny MGnify-style example lives at `examples/abundance_matrix.tsv` (6 samples, 11 lineages at varying depths).
+
+### Taxonomy consolidation (on by default)
+
+`prepare-dataset` and `matrix_to_waypoint_df` now **consolidate the taxonomy before
+converting**, and print or warn about what they changed. Pass `--no_consolidate`
+(CLI) or `consolidate=False` (Python) for the previous behaviour.
+
+Two things are consolidated, and neither renames a taxon:
+
+- **Rows restated by their children.** Profilers like MetaPhlAn report every rank,
+  giving each parent the sum of its children — so a file can sum to several hundred
+  percent with no row being individually wrong. Row-normalizing that returns a
+  composition in which each parent dilutes its own children. These cells are zeroed
+  *per sample*, because the same column can restate in one sample and hold reads
+  the classifier placed at that rank and no deeper in another, which is valid data.
+  This applies only to nested data. Many exports, MGnify's among them, count each
+  read once, at the depth it was assigned, so a parent row holds only its own reads
+  and is unrelated to its children. A sample is treated as nested only if its
+  parents cover their children in at least 90% of cases (judged across the table
+  when a sample has fewer than 10 parent/child pairs to go on). Elsewhere nothing
+  is zeroed, and the report says so.
+- **Spellings of one lineage.** `k__Bacteria|p__Firmicutes` and
+  `k__Bacteria;p__Firmicutes` are the same reads written two ways, so they are
+  re-spelled to one convention and summed. SILVA's `D_0__`…`D_6__` prefixes, GTDB's
+  `d__` root rank, MGnify v6's `sk__` superkingdom, NCBI's kingdoms
+  (`k__Bacillati` reads as its domain, `k__Bacteria`) and MetaPhlAn's `t__` strain
+  level are all handled. Greengenes brackets are kept: `g__[Ruminococcus]` is a
+  different genus from `g__Ruminococcus`, and the vocabulary holds both.
+
+Nomenclature is a separate matter, because the right answer depends on the
+checkpoint rather than the file: a vocabulary is fixed at training time and may
+predate a rename. `waypoint_bio.inputs` provides `audit_coverage` to measure how
+much of a profile a given checkpoint can address, and `translate_matrix` to rewrite
+labels into the spellings that checkpoint holds. Neither is applied automatically —
+the tokenizer does an exact lookup — so `audit_coverage` reports what the model
+reaches as given *and* what it would reach after translating.
+`waypoint align` (below) does both from the command line.
 
 ### Using the converter from Python
 
@@ -309,6 +349,63 @@ df.to_parquet("my_dataset.parquet")
 # df has columns: 'Taxa' (list[str]) and 'Relative Abundances' (list[float]),
 # indexed by sample ID. Feed it to MicrobiomePretrainingDataset /
 # MicrobiomeBenchmarkDataset directly, or save it for the CLI scripts.
+```
+
+## Checking coverage before analysis
+
+A checkpoint reads one token per taxon from a vocabulary fixed when it was trained.
+Whatever in your table does not reach a token is read as unknown and tells the model
+nothing, so check how much of your data a checkpoint can read before you embed or
+fine-tune on it:
+
+```bash
+# Report only: how much of each sample does this checkpoint read?
+waypoint align --input my_table.tsv \
+    --checkpoint outpost-bio/Waypoint-170m@eb7d87184a73d5c0475379c408c7412cd0514678 \
+    --report_only
+
+# Align and export: writes the dataset plus per-sample and per-label coverage
+waypoint align --input my_table.tsv \
+    --checkpoint outpost-bio/Waypoint-170m@eb7d87184a73d5c0475379c408c7412cd0514678 \
+    --output my_table.aligned.parquet
+```
+
+Pin the checkpoint with `@revision` so the figures name the exact vocabulary they
+were measured against. The report shows coverage as given, after consolidation, and
+after each recovery step, as the mean over samples, pooled over all samples, and for
+the worst sample:
+
+| Step | What it does | Default |
+|---|---|---|
+| exact | Labels the tokenizer already reads. Never changed. | always |
+| respelled | Dialect and spelling differences (`\|`, `D_n__`, `d__`, `sk__`, NCBI kingdoms, empty rank segments, spaces versus underscores) | on |
+| renamed | NCBI renames, in whichever direction the checkpoint needs, including chains such as `p__Actinobacteriota` → `p__Actinobacteria` | on |
+| family fallback | A label that reaches no token goes to its nearest ancestor the vocabulary holds, no higher than `--fallback_cap` (family). Lower resolution, so it is shown but not applied unless you pass `--family_fallback` | off |
+
+When the input holds read counts, the report also gives each sample's read depth
+and how many samples fall under 1,000 reads. The model never sees depth (it takes
+relative abundances), but a coverage figure or a composition built on a handful of
+reads means little, so check the shallow samples before relying on them.
+
+It then lists the unmatched taxa that carry the most abundance, with what the
+fallback would give each one. Chloroplast and mitochondria reads are left as they
+are and never sent to a fallback.
+
+The exported dataset keeps one entry per lineage. Two lineages that reach the same
+token stay two entries, as they were in training; only spellings of one lineage are
+summed. Empty samples are kept as empty rows. `<stem>.coverage.tsv` has coverage
+per sample at each step (and read depth, for counts), so you can drop samples the
+checkpoint barely reads or that have too few reads.
+`<stem>.labels.tsv` has each label, the token it reached, how it reached it, and its
+share.
+
+From Python, pass the vocabulary directly (no transformers needed):
+
+```python
+from waypoint_bio.align import align_table
+result = align_table(matrix, tokenizer.get_vocab(), family_fallback=False)
+print(result.summary())
+df = result.to_waypoint_df()
 ```
 
 ## Benchmark Tasks

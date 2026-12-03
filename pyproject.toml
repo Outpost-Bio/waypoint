@@ -49,6 +49,16 @@ waypoint = "waypoint_bio.cli:main"
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
+[dependency-groups]
+# `uv run --group dev pytest` or `pip install -e '.[dev]'` then `pytest`.
+dev = ["pytest>=8.0"]
+
+[tool.pytest.ini_options]
+# src layout: makes a bare `pytest` work from the repo root without an editable
+# install. The input checks import only pandas, so the suite runs without torch.
+pythonpath = ["src"]
+testpaths = ["tests"]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/waypoint_bio"]
 

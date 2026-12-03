@@ -10,68 +10,39 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Literal, cast
+from typing import cast
 
 from transformers import PreTrainedTokenizer
 
-TaxonRankType = Literal[
-    "species", "genus", "family", "order", "class", "phylum", "kingdom"
-]
-
-TAXON_RANK_PREFIXES: dict[TaxonRankType, str] = {
-    "species": "s__",
-    "genus": "g__",
-    "family": "f__",
-    "order": "o__",
-    "class": "c__",
-    "phylum": "p__",
-    "kingdom": "k__",
-}
-
-TAXON_RANK_ORDER: tuple[TaxonRankType, ...] = (
-    "species",
-    "genus",
-    "family",
-    "order",
-    "class",
-    "phylum",
-    "kingdom",
+# Re-exported for backwards compatibility: these used to be defined here, and
+# callers import them from this module. The definitions moved to _ranks so that
+# waypoint_bio.inputs can use them without pulling transformers.
+from waypoint_bio._ranks import (
+    PREFIX_LEN,
+    PREFIX_TO_RANK,
+    RANK_TO_IDX,
+    TAXON_RANK_ORDER,
+    TAXON_RANK_PREFIXES,
+    TaxonRankType,
+    extract_taxon_label,
 )
 
-PREFIX_TO_RANK = {v: k for k, v in TAXON_RANK_PREFIXES.items()}
-RANK_TO_IDX = {r: i for i, r in enumerate(TAXON_RANK_ORDER)}
-PREFIX_LEN = 3
+#: Declared so the re-exports above are part of this module's public surface
+#: rather than looking like unused imports.
+__all__ = [
+    "PREFIX_LEN",
+    "PREFIX_TO_RANK",
+    "RANK_TO_IDX",
+    "TAXON_RANK_ORDER",
+    "TAXON_RANK_PREFIXES",
+    "VOCAB_FILES_NAMES",
+    "TaxonRankType",
+    "TaxonomicTokenizer",
+    "extract_taxon_label",
+    "load_tokenizer",
+]
 
 VOCAB_FILES_NAMES = {"vocab_file": "vocab.json"}
-
-
-def extract_taxon_label(
-    taxon: str,
-    rank: TaxonRankType,
-    fallback_to_higher_rank: bool = False,
-) -> str | None:
-    """Extract a single rank label (e.g. 'g__Lactobacillus') from a full taxonomy string."""
-    target_idx = RANK_TO_IDX[rank]
-    fallback_seg: str | None = None
-    fallback_idx = len(RANK_TO_IDX)
-    for seg in taxon.strip().split(";"):
-        seg = seg.strip()
-        if len(seg) < PREFIX_LEN:
-            continue
-        r = PREFIX_TO_RANK.get(seg[:PREFIX_LEN])
-        if r is None:
-            continue
-        rank_idx = RANK_TO_IDX[r]
-        if rank_idx == target_idx:
-            return seg
-        if (
-            fallback_to_higher_rank
-            and rank_idx > target_idx
-            and rank_idx < fallback_idx
-        ):
-            fallback_seg = seg
-            fallback_idx = rank_idx
-    return fallback_seg
 
 
 class TaxonomicTokenizer(PreTrainedTokenizer):
@@ -213,8 +184,11 @@ class TaxonomicTokenizer(PreTrainedTokenizer):
         return dict(self._token_to_id)
 
 
-def load_tokenizer(model_path: str):
+def load_tokenizer(model_path: str, revision: str | None = None):
     """Load a tokenizer for a Waypoint model from a local dir or the HF Hub.
+
+    *revision* pins a Hub checkpoint to a commit, branch or tag, so a coverage
+    figure can name exactly which vocabulary it was measured against.
 
     Tries ``AutoTokenizer.from_pretrained`` first (works for HF Hub checkpoints
     that bundle remote code via ``auto_map``) and falls back to constructing
@@ -225,6 +199,7 @@ def load_tokenizer(model_path: str):
     from transformers import AutoTokenizer
 
     try:
-        return AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+        return AutoTokenizer.from_pretrained(
+            model_path, trust_remote_code=True, revision=revision)
     except (AttributeError, ValueError, OSError):
-        return TaxonomicTokenizer.from_pretrained(model_path)
+        return TaxonomicTokenizer.from_pretrained(model_path, revision=revision)

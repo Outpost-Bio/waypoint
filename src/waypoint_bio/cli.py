@@ -11,6 +11,7 @@ _SUBCOMMANDS = {
     "finetune":         ("waypoint_bio.finetune",         "Fine-tune a Waypoint model on labelled data"),
     "embed":            ("waypoint_bio.embed",            "Generate per-sample embeddings"),
     "prepare-dataset":  ("waypoint_bio.prepare_dataset",  "Convert an abundance matrix into waypoint format"),
+    "align":            ("waypoint_bio.align",            "Report and maximise a table's coverage of a checkpoint's vocabulary"),
 }
 
 
@@ -19,7 +20,7 @@ def main() -> None:
     sub = parser.add_subparsers(
         dest="cmd",
         required=True,
-        metavar="{pretrain,benchmark,finetune,embed,prepare-dataset}",
+        metavar="{pretrain,benchmark,finetune,embed,prepare-dataset,align}",
     )
     for name, (_module_path, help_text) in _SUBCOMMANDS.items():
         # Eager add_arguments() would pull in torch via pretrain/benchmark/embed,
