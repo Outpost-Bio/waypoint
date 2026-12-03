@@ -1,6 +1,6 @@
 [project]
 name = "waypoint-bio"
-version = "1.0.4"
+version = "1.1.1"
 description = "Microbiome foundation models — pretraining, benchmarking, and embedding utilities for Waypoint."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -58,6 +58,16 @@ dev = ["pytest>=8.0"]
 # install. The input checks import only pandas, so the suite runs without torch.
 pythonpath = ["src"]
 testpaths = ["tests"]
+
+[tool.hatch.build.targets.sdist]
+# Keep the source release to the package, its tests and the build script.
+# The webinar slides and notebooks live in the repository, not on PyPI.
+exclude = [
+    "examples/webinar/",
+    "EVALUATION.md",
+    ".github/",
+    ".gitlab-ci.yml",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/waypoint_bio"]
